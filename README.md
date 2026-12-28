@@ -1,118 +1,92 @@
-# Mini IDS (Python)
+# Mini IDS
 
-This project is a mini intrusion detection system (IDS), not just a traffic monitor.
+A small network intrusion detection system in Python. It watches network traffic, learns what normal bandwidth looks like, and warns about port scans, password guessing, connection floods, ARP spoofing and more.
 
-It provides:
-- adaptive behavioral baseline (z-score anomaly detection)
-- active connection snapshot export
-- packet sniffing with layered detection logic
-- structured JSONL intelligence logs + standard text logs
-- live graph dashboard with suspicious IP/port/rule insights
-- attack simulation script to validate detections
+![Charts of bandwidth and alerts, made from simulated data](docs/dashboard.png)
 
-## Features
+*Simulated data, made with `python -m benchmarks.demo_logs`.*
 
-Detection rules currently implemented:
-- `Behavioral_Upload_Anomaly` / `Behavioral_Download_Anomaly`: adaptive anomalies based on rolling baseline + z-score
-- `Blacklisted_Source_IP`: packet source appears in local blacklist
-- `Unknown_Source_IP`: packet source is not in your whitelist (optional)
-- `High_Packet_Rate`: too many packets from one source in a short window
-- `Uncommon_Destination_Port`: traffic to destination ports outside your baseline set
-- `Possible_Port_Scan`: one source touches many unique destination ports in a short window
-- `Repeated_Failed_Connections`: repeated suspicious connection states via `psutil`
+## Why I rebuilt it
+
+Version 1 raised **8,193 alerts** on my own computer. When I looked at them, 74% came from one rule that counted normal closed connections as "failed". Most of the rest came from ordinary replies to my browser. An IDS that is always shouting is one nobody listens to.
+
+Version 2 follows the TCP handshake instead of counting packets, so it can tell who opened a connection and whether it really failed.
+
+## Results
+
+Both versions were given the same simulated traffic (`python -m benchmarks.evaluate`):
+
+| | Version 1 | Version 2 |
+|---|---|---|
+| False alerts on 6 kinds of normal traffic | 456 | 0 |
+| Alerts for one 200-port scan | 1,064 | 1 |
+| Attacks named correctly | not measured | 8 of 9 |
+
+The missed attack is a very slow scan, which tries one port every 30 seconds. **These numbers come from traffic I simulated, and I built the rules with the same scenarios in mind, so expect real networks to be messier.** Version 1's "failed connection" rule needs a live computer, so it is not in this comparison.
+
+## What it detects
+
+| Rule | Severity | Meaning |
+|---|---|---|
+| `Port_Scan` | High | One device tries 20+ ports on another within 10 seconds |
+| `Slow_Port_Scan` | Medium | The same, spread out: 40+ ports within 10 minutes |
+| `Host_Sweep` | High | One device tries the same unusual port on 20+ devices |
+| `Possible_Brute_Force` | High | 12+ logins opened to SSH, RDP and similar in a minute |
+| `Connection_Burst` | High | 100+ new connections to one service in 10 seconds |
+| `ARP_Change` | High | An IP address moves to a different network card |
+| `Blocked_IP` | High | Traffic to or from an address on your block list |
+| `Repeated_Failed_Connections` | Medium | 15+ refused or unanswered connections in 10 seconds |
+| `ICMP_Flood` | Medium | 200+ pings in 10 seconds |
+| `Uncommon_Port` | Low | A connection to a port that is not on the common list |
+| `Unusual_Upload` / `Unusual_Download` | Low | Bandwidth stays far above the recent normal |
 
 ## Setup
 
+Needs Python 3.10 or newer. On Windows, also install [Npcap](https://npcap.com).
+
 ```bash
 python -m venv .venv
-.venv\Scripts\activate
+.venv\Scripts\activate        # macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Windows note:
-- For full packet visibility, install Npcap and run terminal as Administrator.
-
-## Run IDS
+## Use
 
 ```bash
-python mini_ids.py
+python -m mini_ids monitor                  # watch live traffic (run as Administrator/root)
+python -m mini_ids replay capture.pcap      # check a saved capture, no special rights needed
+python -m mini_ids dashboard                # live charts
+python -m mini_ids insights                 # summary of saved alerts
+python -m mini_ids simulate scan            # send safe test traffic to your own computer
 ```
 
-Useful options:
+Add `--help` to any command for its settings. The simulator refuses to run against public addresses. Only monitor networks you own or have permission to test.
 
-```bash
-python mini_ids.py --baseline-window 120 --baseline-zscore 2.8 --pps-threshold 80 --window-seconds 15 --allowed-ports 22,53,80,443,3389 --blacklist-ips 203.0.113.12,198.51.100.9
-```
-
-Outputs:
-- Alerts log: `logs/ids.log`
-- Structured alerts: `logs/alerts.jsonl`
-- Connections snapshot: `logs/connections_snapshot.csv`
-- Throughput metrics: `logs/traffic_metrics.csv`
-
-## Run Dashboard
-
-In a second terminal while IDS is running:
-
-```bash
-python dashboard.py
-```
-
-This opens a live chart window:
-- throughput + behavioral anomaly markers
-- top suspicious source IPs
-- most targeted destination ports
-- recent attack-rule frequency
-
-## Validate It (Attack Simulation)
-
-Run IDS first, then in another terminal:
-
-Port scan simulation:
-```bash
-python attack_simulator.py --mode portscan --target 127.0.0.1 --start-port 1 --end-port 512
-```
-
-Traffic burst simulation:
-```bash
-python attack_simulator.py --mode flood --target 127.0.0.1 --ports 22,80,443,8080 --workers 40 --rounds 40
-```
-
-Repeated failed-connection simulation:
-```bash
-python attack_simulator.py --mode failed --target 127.0.0.1 --closed-port 65000 --attempts 300
-```
-
-## AI-Assisted Insights
-
-Generate insights/recommendations from structured logs:
-
-```bash
-python ai_insights.py --alerts-jsonl logs/alerts.jsonl --out logs/insights.json
-```
-
-This produces:
-- top noisy/suspicious source IPs
-- dominant rule patterns
-- likely blacklist candidates
-- threshold tuning hints
-
-## Project Structure
+## How it works
 
 ```text
-mini_ids.py         # IDS engine (adaptive + rule-based)
-dashboard.py        # live intelligence dashboard
-attack_simulator.py # controlled attack simulation
-ai_insights.py      # log analysis + recommendations
-requirements.txt
-logs/               # created at runtime
+capture.py   packets -> simple events        engine.py     detection rules
+baseline.py  learns normal bandwidth         monitor.py    live loop
+storage.py   log files                       dashboard.py  charts
 ```
 
-## Detection Rationale
+- **The engine never reads the clock or the network.** Time comes from the packets, so live traffic, a saved capture and a test all behave the same way.
+- **The bandwidth baseline uses the median, not the mean.** A big spike drags the mean up and hides the next spike. The median barely moves.
+- **Memory is limited.** Old state is forgotten and log files rotate.
 
-Each alert rule should be mapped to a short analyst explanation in your report/demo:
-- Why it is suspicious
-- What normal behavior looks like in your environment
-- Which threshold was chosen and why
+## Limits
 
-Tune thresholds for your machine/network. Defaults are intentionally conservative for demos.
+- Very slow scans (about one port every 15 seconds or slower) are missed. Watching for longer would use more memory and risk more false alerts.
+- It sees only traffic that reaches this computer, and cannot read encrypted content.
+- "Brute force" means many logins were opened. It cannot see whether the passwords were wrong.
+- A router replacement also triggers `ARP_Change`.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -t .
+```
+
+## Credits
+
+Made by Aditya Kumar. Version 2, its tests and its documentation were written with help from an AI assistant (Claude Code).
